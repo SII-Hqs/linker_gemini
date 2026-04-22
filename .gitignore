@@ -7,6 +7,8 @@ build/
 
 # Recordings data (too large for git)
 recordings/
+my_data/
+# camera_params/
 
 # SDK logs
 Log/
@@ -20,6 +22,8 @@ Log/
 
 # SII
 .sii/
+
+# .codex
 
 # OS
 .DS_Store
