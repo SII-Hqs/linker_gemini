@@ -9,6 +9,7 @@ build/
 recordings/
 my_data/
 camera_params/
+test_v/
 
 # SDK logs
 Log/
