@@ -8,10 +8,17 @@ build/
 # Recordings data (too large for git)
 recordings/
 my_data/
-# camera_params/
+camera_params/
 
 # SDK logs
 Log/
+
+pyorbbecsdk/
+
+output.bag
+output.mp4
+
+*.png
 
 # IDE / Editor
 .vscode/

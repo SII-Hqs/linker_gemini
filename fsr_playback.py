@@ -7,6 +7,7 @@ import numpy as np
 import os
 import csv
 import sys
+import json
 from collections import deque
 
 # ================= 配置参数 =================
@@ -54,12 +55,6 @@ def draw_pressure_plot(all_pressures, current_idx, sync_error_ms=None, width=640
         cv2.putText(plot, f"{int(y_val)}", (5, y_px + 4),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.35, (180, 180, 180), 1, cv2.LINE_AA)
 
-    thresh_y = margin_top + plot_h - int(plot_h * (PRESSURE_THRESHOLD - y_min) / y_range)
-    thresh_y = int(np.clip(thresh_y, margin_top, margin_top + plot_h))
-    cv2.line(plot, (margin_left, thresh_y), (margin_left + plot_w, thresh_y), (0, 0, 255), 1, cv2.LINE_AA)
-    cv2.putText(plot, f"Thresh:{PRESSURE_THRESHOLD}", (margin_left + plot_w - 130, thresh_y - 5),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 0, 255), 1, cv2.LINE_AA)
-
     n = len(window_data)
     points = []
     for i, val in enumerate(window_data):
@@ -91,25 +86,50 @@ def draw_pressure_plot(all_pressures, current_idx, sync_error_ms=None, width=640
 
 def load_session(session_path):
     """加载采集session数据"""
-    color_dir = os.path.join(session_path, 'color')
+    old_color_dir = os.path.join(session_path, 'color')
+    new_rgb_dir = os.path.join(session_path, 'rgb')
+    color_dir = new_rgb_dir if os.path.isdir(new_rgb_dir) else old_color_dir
     depth_npy_dir = os.path.join(session_path, 'depth_npy')
     frame_csv_path = os.path.join(session_path, 'frame_log.csv')
     pressure_csv_path = os.path.join(session_path, 'pressure_log.csv')
+    metadata_path = os.path.join(session_path, 'metadata.json')
+
+    metadata = {}
+    if os.path.exists(metadata_path):
+        try:
+            with open(metadata_path, 'r', encoding='utf-8') as f:
+                metadata = json.load(f)
+        except Exception as e:
+            print(f"[Warning] Failed to read metadata.json: {e}")
 
     # 加载帧对齐日志
     frame_log = []
     if os.path.exists(frame_csv_path):
         with open(frame_csv_path, 'r') as f:
-            reader = csv.reader(f)
-            next(reader)  # skip header
+            reader = csv.DictReader(f)
             for row in reader:
-                frame_log.append({
-                    'frame_idx': int(row[0]),
-                    'frame_timestamp_ms': int(row[1]),
-                    'matched_pressure': int(row[2]),
-                    'pressure_timestamp_ms': int(row[3]),
-                    'sync_error_ms': float(row[4]),
-                })
+                try:
+                    if 'image_path' in row:
+                        frame_log.append({
+                            'frame_idx': int(row['frame_idx']),
+                            'image_path': row['image_path'],
+                            'frame_timestamp_ms': int(row['frame_timestamp_ms']),
+                            'matched_pressure': int(row['matched_pressure']),
+                            'pressure_timestamp_ms': int(row['pressure_timestamp_ms']),
+                            'sync_error_ms': float(row['sync_error_ms']),
+                        })
+                    else:
+                        frame_ts_ms = int(row['frame_timestamp_ms'])
+                        frame_log.append({
+                            'frame_idx': int(row['frame_idx']),
+                            'image_path': os.path.join('color', f"{frame_ts_ms}.png"),
+                            'frame_timestamp_ms': frame_ts_ms,
+                            'matched_pressure': int(row['matched_pressure']),
+                            'pressure_timestamp_ms': int(row['pressure_timestamp_ms']),
+                            'sync_error_ms': float(row['sync_error_ms']),
+                        })
+                except (KeyError, ValueError) as e:
+                    print(f"[Warning] Skipping bad frame_log row: {row} ({e})")
     else:
         print(f"[Warning] frame_log.csv not found, falling back to pressure_log.csv only")
 
@@ -117,10 +137,19 @@ def load_session(session_path):
     pressure_log = []
     if os.path.exists(pressure_csv_path):
         with open(pressure_csv_path, 'r') as f:
-            reader = csv.reader(f)
-            next(reader)
+            reader = csv.DictReader(f)
             for row in reader:
-                pressure_log.append((int(row[0]), int(row[1])))
+                try:
+                    timestamp_ms = int(row['timestamp_ms'])
+                    if 'pressure' in row:
+                        pressure = int(row['pressure'])
+                    else:
+                        # 兼容极早期两列格式：timestamp_ms,pressure
+                        values = list(row.values())
+                        pressure = int(values[1])
+                    pressure_log.append((timestamp_ms, pressure))
+                except (KeyError, ValueError, IndexError) as e:
+                    print(f"[Warning] Skipping bad pressure_log row: {row} ({e})")
 
     print(f"[Info] Loaded {len(frame_log)} aligned frames, {len(pressure_log)} pressure samples")
 
@@ -129,6 +158,8 @@ def load_session(session_path):
         'pressure_log': pressure_log,
         'color_dir': color_dir,
         'depth_npy_dir': depth_npy_dir,
+        'session_path': session_path,
+        'metadata': metadata,
     }
 
 
@@ -149,24 +180,30 @@ def find_pressure_index(pressure_log, target_ts_ms):
 
 
 def main():
-    base_dir = 'recordings/fsr_capture'
+    base_dir = 'recordings/fsr_rgb_capture'
     if len(sys.argv) > 1:
         session_path = sys.argv[1]
     else:
-        if not os.path.isdir(base_dir):
-            print(f"[Error] Directory not found: {base_dir}")
-            return
-        sessions = sorted([d for d in os.listdir(base_dir)
-                           if os.path.isdir(os.path.join(base_dir, d))])
+        search_dirs = [base_dir, 'recordings/fsr_capture']
+        sessions = []
+        for root in search_dirs:
+            if not os.path.isdir(root):
+                continue
+            sessions.extend([
+                os.path.join(root, d)
+                for d in os.listdir(root)
+                if os.path.isdir(os.path.join(root, d))
+            ])
         if not sessions:
-            print(f"[Error] No sessions found in {base_dir}")
+            print(f"[Error] No sessions found in: {', '.join(search_dirs)}")
             return
+        sessions = sorted(sessions)
         print("Available sessions:")
         for i, s in enumerate(sessions):
             print(f"  [{i}] {s}")
         choice = input(f"Select session [0-{len(sessions)-1}] (default: latest): ").strip()
         idx = len(sessions) - 1 if choice == '' else int(choice)
-        session_path = os.path.join(base_dir, sessions[idx])
+        session_path = sessions[idx]
 
     print(f"[Info] Loading session: {session_path}")
     session = load_session(session_path)
@@ -175,7 +212,7 @@ def main():
 
     frame_log = session['frame_log']
     pressure_log = session['pressure_log']
-    color_dir = session['color_dir']
+    session_path = session['session_path']
     depth_npy_dir = session['depth_npy_dir']
     all_pressures = [p for _, p in pressure_log]
 
@@ -204,9 +241,18 @@ def main():
         matched_pressure = entry['matched_pressure']
         sync_error = entry['sync_error_ms']
 
-        # 加载图像
+        # 加载图像。新版数据直接记录 image_path，旧版数据由时间戳推导。
+        image_path = entry.get('image_path')
+        if image_path:
+            color_path = os.path.join(session_path, image_path)
+            if not os.path.exists(color_path) and image_path.startswith('color' + os.sep):
+                color_path = os.path.join(session_path, 'rgb', os.path.basename(image_path))
+        else:
+            color_path = os.path.join(session_path, 'rgb', f"{frame_ts_ms}.png")
+            if not os.path.exists(color_path):
+                color_path = os.path.join(session_path, 'color', f"{frame_ts_ms}.png")
+
         ts_str = str(frame_ts_ms)
-        color_path = os.path.join(color_dir, f"{ts_str}.png")
         depth_path = os.path.join(depth_npy_dir, f"{ts_str}.npy")
 
         color_img = cv2.imread(color_path) if os.path.exists(color_path) else None
@@ -238,21 +284,6 @@ def main():
             display = np.vstack([top_row, pressure_plot])
         else:
             display = draw_pressure_plot(all_pressures, p_idx, sync_error, width=1280, height=720)
-
-        # 叠加信息
-        elapsed = (frame_ts_ms - t0) / 1000.0
-        info = f"Time: {elapsed:.1f}s / {total_duration_s:.1f}s | " \
-               f"Frame: {current_idx}/{total_frames} | " \
-               f"Speed: {speed:.1f}x | " \
-               f"Pressure: {matched_pressure} | " \
-               f"{'PAUSED' if paused else 'PLAYING'}"
-        cv2.putText(display, info, (10, 25),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
-
-        if sync_error >= 0:
-            sync_color = (0, 255, 0) if sync_error < 10 else (0, 165, 255) if sync_error < 30 else (0, 0, 255)
-            cv2.putText(display, f"sync: {sync_error:.1f}ms", (display.shape[1] - 160, 25),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, sync_color, 1, cv2.LINE_AA)
 
         cv2.imshow(WINDOW_NAME, display)
 
