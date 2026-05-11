@@ -16,7 +16,7 @@ Log/
 
 pyorbbecsdk/
 
-output.bag
+*.bag
 output.mp4
 
 *.png
